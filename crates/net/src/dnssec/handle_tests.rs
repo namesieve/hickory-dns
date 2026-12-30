@@ -177,6 +177,98 @@ async fn cname_chain_order_survives_validation() {
     }
 }
 
+/// RFC 4035 section 5.3.1: the signer of an RRset must be the zone that contains it. The key of
+/// `com.` must not be able to sign data of the zone `example.com.` below it.
+#[tokio::test]
+async fn parent_zone_cannot_sign_data_of_secure_child_zone() {
+    subscribe();
+
+    let example = Name::from_ascii("example.com.").unwrap();
+    let www = Name::from_ascii("www.example.com.").unwrap();
+    for name in [&www, &example] {
+        let mut fixture = MockHandleBuilder::new(Parent::Secure);
+        fixture.respond_signed_by_com(name);
+        fixture.respond(&www, RecordType::NS, [], [unsigned_soa(&example)]);
+        let (handle, _) = fixture.build();
+        assert_eq!(lookup_a_proof(&handle, name).await, Proof::Bogus);
+    }
+}
+
+/// The data of a zone without a DS record is insecure, also if it has a signature of the zone
+/// above it.
+#[tokio::test]
+async fn parent_zone_signature_does_not_secure_insecure_child_zone() {
+    subscribe();
+
+    let example = Name::from_ascii("example.com.").unwrap();
+    let www = Name::from_ascii("www.example.com.").unwrap();
+    let mut fixture = MockHandleBuilder::new(Parent::Insecure);
+    fixture.respond_signed_by_com(&www);
+    fixture.respond(&www, RecordType::NS, [], [unsigned_soa(&example)]);
+    let (handle, _) = fixture.build();
+    assert_eq!(lookup_a_proof(&handle, &www).await, Proof::Insecure);
+}
+
+/// A name in the zone of the signer needs one more query, however many labels it has.
+#[tokio::test]
+async fn zone_signs_name_with_many_labels() {
+    subscribe();
+
+    let com = Name::from_ascii("com.").unwrap();
+    let name = Name::from_ascii("a.b.c.d.com.").unwrap();
+    let mut fixture = MockHandleBuilder::new(Parent::Secure);
+    fixture.respond_signed_by_com(&name);
+    fixture.respond(&name, RecordType::NS, [], [unsigned_soa(&com)]);
+    let (handle, queries) = fixture.build();
+    assert_eq!(lookup_a_proof(&handle, &name).await, Proof::Secure);
+    let ns_queries = queries.0.lock().unwrap();
+    let ns_queries = ns_queries.iter().filter(|q| q.query_type == RecordType::NS);
+    assert_eq!(ns_queries.count(), 1);
+}
+
+/// The search for the zone is not authenticated, so only a proven delegation can make an answer
+/// bogus. A server that fails for NS queries, or sends the wrong SOA record, does no harm.
+#[tokio::test]
+async fn zone_search_without_proven_delegation_is_ignored() {
+    subscribe();
+
+    let com = Name::from_ascii("com.").unwrap();
+    let other = Name::from_ascii("other.com.").unwrap();
+    let www = Name::from_ascii("www.other.com.").unwrap();
+    for wrong_soa in [false, true] {
+        let mut fixture = MockHandleBuilder::new(Parent::Secure);
+        fixture.respond_signed_by_com(&www);
+        if wrong_soa {
+            fixture.respond(&www, RecordType::NS, [], [unsigned_soa(&other)]);
+            let nsec = NSEC::new(
+                Name::from_ascii("other0.com.").unwrap(),
+                [RecordType::A, RecordType::RRSIG, RecordType::NSEC],
+            );
+            let nsec = RData::DNSSEC(DNSSECRData::NSEC(nsec));
+            let mut authorities = sign([unsigned_soa(&com)], &fixture.com);
+            authorities.extend(sign(
+                [Record::from_rdata(other.clone(), TTL, nsec)],
+                &fixture.com,
+            ));
+            fixture.respond(&other, RecordType::DS, [], authorities);
+        }
+        let (handle, _) = fixture.build();
+        assert_eq!(lookup_a_proof(&handle, &www).await, Proof::Secure);
+    }
+}
+
+async fn lookup_a_proof(handle: &DnssecDnsHandle<MockHandle>, name: &Name) -> Proof {
+    let response = handle
+        .lookup(
+            Query::query(name.clone(), RecordType::A),
+            DnsRequestOptions::default(),
+        )
+        .first_answer()
+        .await
+        .unwrap();
+    response.answers[0].proof
+}
+
 async fn lookup_child_a(handle: &DnssecDnsHandle<MockHandle>) -> Result<DnsResponse, NetError> {
     let name = Name::from_ascii("www.child.example.com.").unwrap();
     handle
@@ -197,6 +289,7 @@ async fn lookup_child_a(handle: &DnssecDnsHandle<MockHandle>) -> Result<DnsRespo
 /// `example.com.` zone's records are unsigned.
 struct MockHandleBuilder {
     root: DnssecSigner,
+    com: Arc<DnssecSigner>,
     responses: HashMap<(LowerName, RecordType), Message>,
 }
 
@@ -212,20 +305,21 @@ impl MockHandleBuilder {
             Duration::from_secs(86400),
         );
 
-        let mut new = Self {
-            root,
-            responses: HashMap::default(),
-        };
-
         let key =
             Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
         let com_public_key = key.to_public_key().unwrap();
-        let com = DnssecSigner::new(
+        let com = Arc::new(DnssecSigner::new(
             DNSKEY::from_key(&com_public_key),
             Box::new(key),
             Name::from_ascii("com.").unwrap(),
             Duration::from_secs(86400),
-        );
+        ));
+
+        let mut new = Self {
+            root,
+            com: com.clone(),
+            responses: HashMap::default(),
+        };
 
         let key =
             Ed25519SigningKey::from_pkcs8(&Ed25519SigningKey::generate_pkcs8().unwrap()).unwrap();
@@ -297,6 +391,12 @@ impl MockHandleBuilder {
         new
     }
 
+    /// Answer the A query for a name with a record that has a signature of `com.`.
+    fn respond_signed_by_com(&mut self, name: &Name) {
+        let answers = sign([a(name)], &self.com);
+        self.respond(name, RecordType::A, answers, []);
+    }
+
     fn respond(
         &mut self,
         name: &Name,
@@ -313,7 +413,9 @@ impl MockHandleBuilder {
     }
 
     fn build(self) -> (DnssecDnsHandle<MockHandle>, QueryLog) {
-        let Self { root, responses } = self;
+        let Self {
+            root, responses, ..
+        } = self;
         let queries = QueryLog::default();
         let handle = MockHandle {
             responses: Arc::new(responses),

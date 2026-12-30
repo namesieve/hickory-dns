@@ -23,7 +23,7 @@ use std::{
 };
 
 use futures_util::{
-    future::{self, FutureExt},
+    future,
     stream::{self, Stream, StreamExt},
 };
 use lru_cache::LruCache;
@@ -1132,35 +1132,42 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                     return None;
                 }
 
-                Some(
-                    self.lookup(query.clone(), *options)
-                        .first_answer()
-                        .map(move |result| match result {
-                            Ok(message) => {
-                                // Report a failed signature as an error, so that select_ok()
-                                // below tries the remaining RRSIGs.
-                                match verify_rrsig_with_keys(message, &rrsig, rrset, *current_time)
-                                {
-                                    Some((proof, adjusted_ttl)) => Ok(RrsetProof {
-                                        proof,
-                                        adjusted_ttl,
-                                        rrsig_index: Some(i),
-                                    }),
-                                    None => Err(ProofError::new(
-                                        Proof::Bogus,
-                                        ProofErrorKind::RrsigsUnverified {
-                                            name: rrset.name().clone(),
-                                            record_type: rrset.record_type(),
-                                        },
-                                    )),
-                                }
-                            }
-                            Err(net) => Err(ProofError::new(
+                Some(Box::pin(async move {
+                    let message = match self.lookup(query.clone(), *options).first_answer().await {
+                        Ok(message) => message,
+                        Err(net) => {
+                            return Err(ProofError::new(
                                 Proof::Bogus,
                                 ProofErrorKind::Net { query, net },
-                            )),
-                        }),
-                )
+                            ));
+                        }
+                    };
+
+                    // Report a failed signature as an error, so that select_ok() below tries the
+                    // remaining RRSIGs.
+                    let Some((proof, adjusted_ttl)) =
+                        verify_rrsig_with_keys(message, &rrsig, rrset, *current_time)
+                    else {
+                        return Err(ProofError::new(
+                            Proof::Bogus,
+                            ProofErrorKind::RrsigsUnverified {
+                                name: rrset.name().clone(),
+                                record_type: rrset.record_type(),
+                            },
+                        ));
+                    };
+
+                    if proof.is_secure() {
+                        self.verify_signer_zone(rrset, &rrsig.data().input().signer_name, *options)
+                            .await?;
+                    }
+
+                    Ok(RrsetProof {
+                        proof,
+                        adjusted_ttl,
+                        rrsig_index: Some(i),
+                    })
+                }))
             })
             .collect::<Vec<_>>();
 
@@ -1180,6 +1187,94 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         drop(rest);
 
         Ok(proof)
+    }
+
+    /// Checks that no zone cut is between the signer of an RRset and the RRset.
+    ///
+    /// [RFC 4035 section 5.3.1](https://datatracker.ietf.org/doc/html/rfc4035#section-5.3.1): "The
+    /// RRSIG RR's Signer's Name field MUST be the name of the zone that contains the RRset". Without
+    /// this check, the keys of a zone can sign data of each zone below it.
+    ///
+    /// One NS query for the owner name shows the zone that contains it: the response has either the
+    /// NS RRset of the name, or the SOA record of the zone. This response is not authenticated, so it
+    /// is only a hint, and the DS RRset of that zone decides. A server that fails for NS queries, or
+    /// that sends a wrong SOA record, thus does not make a good RRset bogus.
+    ///
+    /// Returns an error with an `Insecure` proof if the RRset is in a zone that is proven to be
+    /// insecure, and with a `Bogus` proof if it is in a secure zone other than that of the signer.
+    async fn verify_signer_zone(
+        &self,
+        rrset: &RecordSet,
+        signer: &Name,
+        options: DnsRequestOptions,
+    ) -> Result<(), ProofError> {
+        let mut name = match rrset.record_type() {
+            // At a zone cut, DS and NSEC records belong to the parent zone. The owner name of an
+            // NSEC3 record is one label below its zone. A CNAME record cannot be at a zone apex.
+            RecordType::DS | RecordType::NSEC | RecordType::NSEC3 | RecordType::CNAME => {
+                rrset.name().base_name()
+            }
+            _ => rrset.name().clone(),
+        };
+
+        let zone = loop {
+            if &name == signer || !signer.zone_of(&name) {
+                return Ok(());
+            }
+
+            let result = self
+                .handle
+                .lookup(Query::query(name.clone(), RecordType::NS), options)
+                .first_answer()
+                .await;
+            let hint = match &result {
+                Ok(response) => {
+                    let records = response.answers.iter().chain(&response.authorities);
+                    zone_hint(&name, records)
+                }
+                Err(NetError::Dns(DnsError::NoRecordsFound(no_records))) => {
+                    let soa = no_records.soa.as_ref();
+                    let soa = soa.map(|soa| ZoneHint::Zone(soa.name.clone()));
+                    let authorities = no_records.authorities.iter().flat_map(|all| all.iter());
+                    zone_hint(&name, authorities).or(soa)
+                }
+                Err(error) => {
+                    debug!(%name, %error, "cannot look for the zone of an RRset");
+                    None
+                }
+            };
+
+            match hint {
+                Some(ZoneHint::Zone(zone)) => break zone,
+                Some(ZoneHint::Alias) => name = name.base_name(),
+                None => return Ok(()),
+            }
+        };
+
+        // The zone of the RRset must be below that of the signer, and not the same.
+        if &zone == signer || !signer.zone_of(&zone) || !zone.zone_of(&name) {
+            return Ok(());
+        }
+
+        match self.fetch_ds_records(zone.clone(), options).await {
+            Ok(_) => {
+                warn!(
+                    signer_name = %signer,
+                    rrset_name = %rrset.name(),
+                    %zone,
+                    "RRSIG signer name is not the zone that contains the RRset",
+                );
+                Err(ProofError::new(
+                    Proof::Bogus,
+                    ProofErrorKind::RrsigsUnverified {
+                        name: rrset.name().clone(),
+                        record_type: rrset.record_type(),
+                    },
+                ))
+            }
+            Err(err) if matches!(err.kind(), ProofErrorKind::DsRecordShouldExist { .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// An internal function used to clone the handle, but maintain some information back to the
@@ -1328,6 +1423,37 @@ fn verify_rrsig_with_keys(
     } else {
         None
     }
+}
+
+/// What the response to an NS query shows about the zone that contains the name.
+enum ZoneHint {
+    /// The apex of the zone.
+    Zone(Name),
+    /// The name has a CNAME record, so it is not a zone apex. The rest of the response is about the
+    /// target of the CNAME record.
+    Alias,
+}
+
+/// Find the zone that contains `name` in the records of the response to an NS query for it.
+fn zone_hint<'a>(
+    name: &Name,
+    records: impl Iterator<Item = &'a Record> + Clone,
+) -> Option<ZoneHint> {
+    let has = |record_type| {
+        records
+            .clone()
+            .any(|r| r.record_type() == record_type && &r.name == name)
+    };
+    if has(RecordType::CNAME) {
+        return Some(ZoneHint::Alias);
+    }
+    if has(RecordType::NS) {
+        return Some(ZoneHint::Zone(name.clone()));
+    }
+    records
+        .clone()
+        .find(|r| r.record_type() == RecordType::SOA && r.name.zone_of(name))
+        .map(|r| ZoneHint::Zone(r.name.clone()))
 }
 
 /// Find the SOA record, if present, in the response and return its name.
