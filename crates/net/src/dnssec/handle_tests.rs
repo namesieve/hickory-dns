@@ -16,12 +16,13 @@ use time::OffsetDateTime;
 
 use super::DnssecDnsHandle;
 use crate::{
-    error::NetError,
+    error::{DnsError, NetError},
     proto::{
         dnssec::{
-            DigestType, DnssecSigner, Proof, PublicKeyBuf, SigningKey, TrustAnchors,
+            DigestType, DnssecSigner, Nsec3HashAlgorithm, Proof, PublicKeyBuf, SigningKey,
+            TrustAnchors,
             crypto::Ed25519SigningKey,
-            rdata::{DNSKEY, DNSSECRData, DS, NSEC, RRSIG},
+            rdata::{DNSKEY, DNSSECRData, DS, NSEC, NSEC3, RRSIG},
         },
         op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, Query, ResponseCode},
         rr::{
@@ -257,6 +258,116 @@ async fn zone_search_without_proven_delegation_is_ignored() {
     }
 }
 
+/// RFC 4035 section 5.3.4: a wildcard answer is valid if an NSEC record covers the next closer name.
+/// The record does not have to cover the wildcard, because that name exists. This is also so for the
+/// target of a CNAME record.
+#[tokio::test]
+async fn nsec_wildcard_answer_is_secure() {
+    subscribe();
+
+    let com = Name::from_ascii("com.").unwrap();
+    let www = Name::from_ascii("www.wild.com.").unwrap();
+    let alias = Name::from_ascii("alias.com.").unwrap();
+    let zzz = Name::from_ascii("zzz.wild.com.").unwrap();
+    // From `*.wild.com.` to the apex: `www.wild.com.` does not exist.
+    let good = ("*.wild.com.", &com);
+    // Between two names that exist, without the record of the wildcard itself.
+    let between = ("abc.wild.com.", &zzz);
+    // `zzz.wild.com.` is after the name.
+    let wrong = ("zzz.wild.com.", &com);
+    for (name, query_type, (owner, next), secure) in [
+        (&www, RecordType::A, good, true),
+        (&www, RecordType::ANY, good, true),
+        (&www, RecordType::ANY, between, true),
+        (&alias, RecordType::A, good, true),
+        (&www, RecordType::A, wrong, false),
+        (&www, RecordType::ANY, wrong, false),
+        (&alias, RecordType::A, wrong, false),
+    ] {
+        let mut fixture = MockHandleBuilder::new(Parent::Secure);
+        let mut answers = expand("*.wild.com.", &www, &fixture.com);
+        if name == &alias {
+            answers.extend(sign([cname(&alias, &www)], &fixture.com));
+        }
+        let nsec = nsec(owner, next, [RecordType::A]);
+        let authorities = sign([nsec], &fixture.com);
+        fixture.respond(name, query_type, answers, authorities);
+        fixture.respond(&www, RecordType::NS, [], [unsigned_soa(&com)]);
+        let (handle, _) = fixture.build();
+        let query = Query::query(name.clone(), query_type);
+        let result = handle
+            .lookup(query, DnsRequestOptions::default())
+            .first_answer()
+            .await;
+        match result {
+            Ok(response) => {
+                assert!(secure, "{name} {owner}");
+                let mut records = response
+                    .answers
+                    .iter()
+                    .filter(|r| r.record_type() != RecordType::RRSIG);
+                assert!(records.all(|r| r.proof == Proof::Secure));
+            }
+            Err(NetError::Dns(DnsError::Nsec { proof, .. })) => {
+                assert!(!secure, "{name} {owner}");
+                assert_eq!(proof, Proof::Bogus);
+            }
+            Err(error) => panic!("{name} {owner}: {error}"),
+        }
+    }
+}
+
+/// An RRSIG in the answer section does not make a wrong NODATA proof good.
+#[tokio::test]
+async fn unrelated_signature_does_not_prove_nsec3_no_data() {
+    subscribe();
+
+    let com = Name::from_ascii("com.").unwrap();
+    let www = Name::from_ascii("www.com.").unwrap();
+    let other = Name::from_ascii("other.com.").unwrap();
+    let mut fixture = MockHandleBuilder::new(Parent::Secure);
+    // One NSEC3 record of the apex covers all other names, but there is no proof for the wildcard.
+    let hash = Nsec3HashAlgorithm::SHA1.hash(&[], &com, 0).unwrap();
+    let owner = com
+        .prepend_label(data_encoding::BASE32_DNSSEC.encode(hash.as_ref()))
+        .unwrap();
+    let nsec3 = NSEC3::try_new(
+        Nsec3HashAlgorithm::SHA1,
+        false,
+        0,
+        Vec::new(),
+        hash.as_ref().to_vec(),
+        [RecordType::SOA, RecordType::NS],
+    )
+    .unwrap();
+    let nsec3 = Record::from_rdata(owner, TTL, RData::DNSSEC(DNSSECRData::NSEC3(nsec3)));
+    let mut authorities = sign([unsigned_soa(&com)], &fixture.com);
+    authorities.extend(sign([nsec3], &fixture.com));
+    let mut signature = sign([a(&other)], &fixture.com).remove(1);
+    if let RData::DNSSEC(DNSSECRData::RRSIG(rrsig)) = &signature.data {
+        let mut input = rrsig.input().clone();
+        input.num_labels = 1;
+        let rrsig = RRSIG::from_sig(input, rrsig.sig().to_vec());
+        signature.data = RData::DNSSEC(DNSSECRData::RRSIG(rrsig));
+    }
+    fixture.respond(&www, RecordType::A, [signature], authorities);
+    let (handle, _) = fixture.build();
+    let result = handle
+        .lookup(
+            Query::query(www, RecordType::A),
+            DnsRequestOptions::default(),
+        )
+        .first_answer()
+        .await;
+    assert!(matches!(
+        result,
+        Err(NetError::Dns(DnsError::Nsec {
+            proof: Proof::Bogus,
+            ..
+        }))
+    ));
+}
+
 async fn lookup_a_proof(handle: &DnssecDnsHandle<MockHandle>, name: &Name) -> Proof {
     let response = handle
         .lookup(
@@ -455,6 +566,24 @@ fn sign(records: impl IntoIterator<Item = Record>, signer: &DnssecSigner) -> Vec
         RData::DNSSEC(DNSSECRData::RRSIG(rrsig)),
     ));
     records
+}
+
+/// A signed A RRset for `name` that was expanded from `wildcard`.
+fn expand(wildcard: &str, name: &Name, signer: &DnssecSigner) -> Vec<Record> {
+    let mut records = sign([a(&Name::from_ascii(wildcard).unwrap())], signer);
+    for record in &mut records {
+        record.name = name.clone();
+    }
+    records
+}
+
+fn nsec(owner: &str, next: &Name, types: impl IntoIterator<Item = RecordType>) -> Record {
+    let types = types
+        .into_iter()
+        .chain([RecordType::RRSIG, RecordType::NSEC]);
+    let nsec = NSEC::new(next.clone(), types);
+    let data = RData::DNSSEC(DNSSECRData::NSEC(nsec));
+    Record::from_rdata(Name::from_ascii(owner).unwrap(), TTL, data)
 }
 
 fn ds(signer: &DnssecSigner, pub_key: &PublicKeyBuf) -> Record {
