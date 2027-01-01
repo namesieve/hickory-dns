@@ -320,10 +320,13 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         }
 
         // A positive response needs no proof other than the signatures and the wildcard checks above.
+        // For an ANY query, each data record is an answer.
         if message.answers.iter().any(|record| {
             record.name == query.name
                 && (record.record_type() == RecordType::CNAME
-                    || record.record_type() == query.query_type)
+                    || record.record_type() == query.query_type
+                    || (query.query_type == RecordType::ANY
+                        && record.record_type() != RecordType::RRSIG))
         }) {
             return Ok(message);
         }

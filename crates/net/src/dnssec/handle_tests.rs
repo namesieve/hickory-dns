@@ -268,15 +268,21 @@ async fn nsec_wildcard_answer_is_secure() {
     let com = Name::from_ascii("com.").unwrap();
     let www = Name::from_ascii("www.wild.com.").unwrap();
     let alias = Name::from_ascii("alias.com.").unwrap();
+    let zzz = Name::from_ascii("zzz.wild.com.").unwrap();
     // From `*.wild.com.` to the apex: `www.wild.com.` does not exist.
     let good = ("*.wild.com.", &com);
+    // Between two names that exist, without the record of the wildcard itself.
+    let between = ("abc.wild.com.", &zzz);
     // `zzz.wild.com.` is after the name.
     let wrong = ("zzz.wild.com.", &com);
-    for (name, (owner, next), secure) in [
-        (&www, good, true),
-        (&alias, good, true),
-        (&www, wrong, false),
-        (&alias, wrong, false),
+    for (name, query_type, (owner, next), secure) in [
+        (&www, RecordType::A, good, true),
+        (&www, RecordType::ANY, good, true),
+        (&www, RecordType::ANY, between, true),
+        (&alias, RecordType::A, good, true),
+        (&www, RecordType::A, wrong, false),
+        (&www, RecordType::ANY, wrong, false),
+        (&alias, RecordType::A, wrong, false),
     ] {
         let mut fixture = MockHandleBuilder::new(Parent::Secure);
         let mut answers = expand("*.wild.com.", &www, &fixture.com);
@@ -285,10 +291,10 @@ async fn nsec_wildcard_answer_is_secure() {
         }
         let nsec = nsec(owner, next, [RecordType::A]);
         let authorities = sign([nsec], &fixture.com);
-        fixture.respond(name, RecordType::A, answers, authorities);
+        fixture.respond(name, query_type, answers, authorities);
         fixture.respond(&www, RecordType::NS, [], [unsigned_soa(&com)]);
         let (handle, _) = fixture.build();
-        let query = Query::query(name.clone(), RecordType::A);
+        let query = Query::query(name.clone(), query_type);
         let result = handle
             .lookup(query, DnsRequestOptions::default())
             .first_answer()
