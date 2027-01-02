@@ -32,7 +32,7 @@ use crate::serialize::binary::{BinEncodable, BinEncoder};
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[derive(Debug, Ord, PartialOrd, PartialEq, Eq, Clone, Copy, Hash)]
 pub struct SupportedAlgorithms {
-    // right now the number of Algorithms supported are fewer than 8.
+    // right now the number of Algorithms supported is 8. One more needs a larger type.
     bit_map: u8,
 }
 
@@ -45,7 +45,7 @@ impl SupportedAlgorithms {
     /// Specify the entire set is supported
     pub fn all() -> Self {
         Self {
-            bit_map: 0b0111_1111,
+            bit_map: 0b1111_1111,
         }
     }
 
@@ -71,6 +71,7 @@ impl SupportedAlgorithms {
             Algorithm::ECDSAP256SHA256 => Some(4),
             Algorithm::ECDSAP384SHA384 => Some(5),
             Algorithm::ED25519 => Some(6),
+            Algorithm::ED448 => Some(7),
             Algorithm::RSAMD5 | Algorithm::DSA | Algorithm::Unknown(_) => None,
         };
 
@@ -88,6 +89,7 @@ impl SupportedAlgorithms {
             4 => Some(Algorithm::ECDSAP256SHA256),
             5 => Some(Algorithm::ECDSAP384SHA384),
             6 => Some(Algorithm::ED25519),
+            7 => Some(Algorithm::ED448),
             _ => None,
         }
     }
@@ -238,7 +240,7 @@ mod tests {
     #[test]
     fn test_iterator() {
         let supported = SupportedAlgorithms::all();
-        assert_eq!(supported.iter().count(), 7);
+        assert_eq!(supported.iter().count(), 8);
 
         // it just so happens that the iterator has a fixed order...
         let supported = SupportedAlgorithms::all();
@@ -250,6 +252,7 @@ mod tests {
         assert_eq!(iter.next(), Some(Algorithm::ECDSAP256SHA256));
         assert_eq!(iter.next(), Some(Algorithm::ECDSAP384SHA384));
         assert_eq!(iter.next(), Some(Algorithm::ED25519));
+        assert_eq!(iter.next(), Some(Algorithm::ED448));
 
         let mut supported = SupportedAlgorithms::new();
         supported.set(Algorithm::RSASHA256);

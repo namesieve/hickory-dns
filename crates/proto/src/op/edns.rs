@@ -131,6 +131,7 @@ impl Edns {
             Algorithm::ECDSAP256SHA256,
             Algorithm::ECDSAP384SHA384,
             Algorithm::ED25519,
+            Algorithm::ED448,
         ] {
             if algorithm.is_supported() {
                 algorithms.set(algorithm);

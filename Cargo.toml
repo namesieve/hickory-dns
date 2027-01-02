@@ -71,6 +71,8 @@ rustls-pki-types = "1.10"
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = "1"
 ring = "0.17"
+# The exact version: a pre-release can change the API. Used only to verify.
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
 
 
 # net proto

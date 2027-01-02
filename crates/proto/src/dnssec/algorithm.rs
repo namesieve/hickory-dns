@@ -134,6 +134,8 @@ pub enum Algorithm {
     ECDSAP384SHA384,
     /// [RFC 8080](https://datatracker.ietf.org/doc/html/rfc8080)
     ED25519,
+    /// [RFC 8080](https://datatracker.ietf.org/doc/html/rfc8080)
+    ED448,
     /// An unknown algorithm identifier
     Unknown(u8),
 }
@@ -152,6 +154,7 @@ impl Algorithm {
             13 => Self::ECDSAP256SHA256,
             14 => Self::ECDSAP384SHA384,
             15 => Self::ED25519,
+            16 => Self::ED448,
             _ => Self::Unknown(value),
         }
     }
@@ -163,6 +166,7 @@ impl Algorithm {
             Algorithm::ECDSAP256SHA256
                 | Algorithm::ECDSAP384SHA384
                 | Algorithm::ED25519
+                | Algorithm::ED448
                 | Algorithm::RSASHA1
                 | Algorithm::RSASHA1NSEC3SHA1
                 | Algorithm::RSASHA256
@@ -177,6 +181,7 @@ impl Algorithm {
             Self::DSA | Self::RSASHA1 | Self::RSASHA1NSEC3SHA1 => Some(20), // 160 bits
             Self::RSASHA256 | Self::ECDSAP256SHA256 | Self::ED25519 => Some(32), // 256 bits
             Self::ECDSAP384SHA384 => Some(48),
+            Self::ED448 => Some(114),    // 912 bits of SHAKE256
             Self::RSASHA512 => Some(64), // 512 bites
             Self::Unknown(_) => None,
         }
@@ -200,6 +205,7 @@ impl Algorithm {
             Self::ECDSAP256SHA256 => "ECDSAP256SHA256",
             Self::ECDSAP384SHA384 => "ECDSAP384SHA384",
             Self::ED25519 => "ED25519",
+            Self::ED448 => "ED448",
             Self::Unknown(_) => "Unknown",
         }
     }
@@ -238,6 +244,7 @@ impl From<Algorithm> for u8 {
             Algorithm::ECDSAP256SHA256 => 13,
             Algorithm::ECDSAP384SHA384 => 14,
             Algorithm::ED25519 => 15,
+            Algorithm::ED448 => 16,
             Algorithm::Unknown(v) => v,
         }
     }
@@ -265,6 +272,7 @@ mod tests {
             Algorithm::ECDSAP256SHA256,
             Algorithm::ECDSAP384SHA384,
             Algorithm::ED25519,
+            Algorithm::ED448,
         ] {
             assert_eq!(*algorithm, Algorithm::from_u8(Into::<u8>::into(*algorithm)))
         }
@@ -282,6 +290,7 @@ mod tests {
             Algorithm::ECDSAP256SHA256,
             Algorithm::ECDSAP384SHA384,
             Algorithm::ED25519,
+            Algorithm::ED448,
         ];
 
         algorithms.sort();
@@ -297,6 +306,7 @@ mod tests {
                 Algorithm::ECDSAP256SHA256,
                 Algorithm::ECDSAP384SHA384,
                 Algorithm::ED25519,
+                Algorithm::ED448,
             ]
             .iter(),
         ) {
