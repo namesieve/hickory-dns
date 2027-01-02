@@ -381,6 +381,7 @@ impl FetchKeysOpt {
                 | Algorithm::RSASHA512 => String::from("rsa"),
                 Algorithm::ECDSAP256SHA256 | Algorithm::ECDSAP384SHA384 => String::from("ecdsa"),
                 Algorithm::ED25519 => String::from("ed25519"),
+                Algorithm::ED448 => String::from("ed448"),
                 Algorithm::Unknown(v) => format!("unknown_{v}"),
                 alg => panic!("unknown Algorithm {alg:?}"),
             };
