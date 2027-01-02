@@ -46,6 +46,7 @@ pub(super) fn decode_public_key<'a>(
             ECPublicKey::from_public_bytes(public_key, algorithm)?,
         )),
         Algorithm::ED25519 => Ok(Arc::new(Ed25519::from_public_bytes(public_key.into())?)),
+        Algorithm::ED448 => Ok(Arc::new(Ed448::from_public_bytes(public_key)?)),
         Algorithm::RSASHA1
         | Algorithm::RSASHA1NSEC3SHA1
         | Algorithm::RSASHA256
@@ -236,6 +237,41 @@ impl PublicKey for Ed25519<'_> {
 
     fn algorithm(&self) -> Algorithm {
         Algorithm::ED25519
+    }
+}
+
+/// Ed448 public key. `ring` and `aws-lc-rs` do not have this algorithm.
+///
+/// There is no support for signing, so the code uses only public data.
+pub struct Ed448<'k> {
+    raw: &'k [u8],
+    key: ed448_goldilocks::VerifyingKey,
+}
+
+impl<'k> Ed448<'k> {
+    /// The public key is the 57 octets of RFC 8032, section 5.2.5, as a bit string (RFC 8080, section 3).
+    pub fn from_public_bytes(raw: &'k [u8]) -> ProtoResult<Self> {
+        let bytes = <&[u8; ed448_goldilocks::PUBLIC_KEY_LENGTH]>::try_from(raw)
+            .map_err(|_| ProtoError::Crypto("ED448 public key has a wrong length"))?;
+        let key = ed448_goldilocks::VerifyingKey::from_bytes(bytes)
+            .map_err(|_| ProtoError::Crypto("ED448 public key is not valid"))?;
+        Ok(Self { raw, key })
+    }
+}
+
+impl PublicKey for Ed448<'_> {
+    fn public_bytes(&self) -> &[u8] {
+        self.raw
+    }
+
+    fn verify(&self, message: &[u8], signature: &[u8]) -> ProtoResult<()> {
+        ed448_goldilocks::Signature::try_from(signature)
+            .and_then(|signature| self.key.verify_raw(&signature, message))
+            .map_err(|_| ProtoError::Crypto("ED448 signature verification failed"))
+    }
+
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::ED448
     }
 }
 
@@ -585,6 +621,93 @@ mod tests {
                 matches!(err, ProtoError::Crypto("RSA signature verification failed")),
                 "unexpected error for {algorithm:?}: {err:?}",
             );
+        }
+    }
+
+    /// The keys and records of RFC 8080, section 6.2. The signatures there count one label too many
+    /// (erratum), so OpenSSL made these ones with the private keys of the RFC.
+    #[test]
+    fn test_ed448_rfc_8080() {
+        use data_encoding::BASE64;
+
+        use crate::{
+            dnssec::{
+                Verifier,
+                rdata::{DNSKEY, RRSIG, sig::SigInput},
+            },
+            rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber, rdata::MX},
+        };
+
+        let vectors = [
+            (
+                9713,
+                "3kgROaDjrh0H2iuixWBrc8g2EpBBLCdGzHmn+G2MpTPhpj/OiBVHHSfPodx1FYYUcJKm1MDpJtIA",
+                "3cPAHkmlnxcDHMyg7vFC34l0blBhuG1qpwLmjInI8w1CMB29FkEAIJUA0amxWndkmnBZ6SKiwZSAxGILn/NBtOXf\
+                 t0+Gj7FSvOKxE/07+4RQvE581N3Aj/JtIyaiYVdnYtyMWbSNyGEY2213WKsJlwEA",
+            ),
+            (
+                38353,
+                "kkreGWoccSDmUBGAe7+zsbG6ZAFQp+syPmYUurBRQc3tDjeMCJcVMRDmgcNLp5HlHAMy12VoISsA",
+                "E1/oLjSGIbmLny/4fcgM1z4oL6aqo+izT3urCyHyvEp4Sp8Syg1eI+lJ57CSnZqjJP41O/9l4m0AsQ4f7qI1gVnM\
+                 L8vWWiyW2KXhT9kuAICUSxv5OWbf81Rq7Yu60npabODB0QFPb/rkW3kUZmQ0YQUA",
+            ),
+        ];
+        let name = Name::from_ascii("example.com.").unwrap();
+        let mail = |host| {
+            let data = RData::MX(MX::new(10, Name::from_ascii(host).unwrap()));
+            Record::from_rdata(name.clone(), 3600, data)
+        };
+        let (good, bad) = (mail("mail.example.com."), mail("evil.example.com."));
+        for (key_tag, key, signature) in vectors {
+            let key = BASE64.decode(key.as_bytes()).unwrap();
+            let signature = BASE64.decode(signature.as_bytes()).unwrap();
+            let dnskey = |key: &[u8]| {
+                let public = PublicKeyBuf::new(key.to_vec(), Algorithm::from_u8(16));
+                DNSKEY::new(true, true, false, public)
+            };
+            let verify = |key: &[u8], signature: &[u8], record: &Record| {
+                let input = SigInput {
+                    type_covered: RecordType::MX,
+                    algorithm: Algorithm::from_u8(16),
+                    num_labels: 2,
+                    original_ttl: 3600,
+                    sig_expiration: SerialNumber(1440021600),
+                    sig_inception: SerialNumber(1438207200),
+                    key_tag,
+                    signer_name: name.clone(),
+                };
+                let rrsig = RRSIG::from_sig(input, signature.to_vec());
+                dnskey(key).verify_rrsig(&name, DNSClass::IN, &rrsig, [record].into_iter())
+            };
+            assert_eq!(dnskey(&key).calculate_key_tag().unwrap(), key_tag);
+            assert!(Algorithm::from_u8(16).is_supported());
+            verify(&key, &signature, &good).unwrap();
+            assert!(verify(&key, &signature, &bad).is_err());
+            // Data from the network can have each length and each value.
+            for index in [0, 56, 57, 113] {
+                let mut changed = signature.clone();
+                changed[index] ^= 1;
+                assert!(verify(&key, &changed, &good).is_err(), "{index}");
+            }
+            for length in [0, 56, 113] {
+                assert!(verify(&key, &signature[..length], &good).is_err());
+            }
+            let long = [signature.as_slice(), &[0]].concat();
+            assert!(verify(&key, &long, &good).is_err());
+            for wrong in [
+                &key[..56],
+                &[key.as_slice(), &[0]].concat(),
+                &[0; 57],
+                &[0xff; 57],
+            ] {
+                assert!(verify(wrong, &signature, &good).is_err());
+            }
+            // The neutral point would accept a signature of each message.
+            let mut neutral = [0; 57];
+            neutral[0] = 1;
+            let mut forged = [0; 114];
+            forged[0] = 1;
+            assert!(verify(&neutral, &forged, &good).is_err());
         }
     }
 }

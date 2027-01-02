@@ -33,7 +33,7 @@ std = [
 
 dnssec-aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs/aws-lc-sys", "aws-lc-rs/ring-io", "__dnssec"]
 dnssec-ring = ["dep:ring", "__dnssec"]
-__dnssec = ["dep:bitflags", "dep:rustls-pki-types", "dep:time", "std"]
+__dnssec = ["dep:bitflags", "dep:ed448-goldilocks", "dep:rustls-pki-types", "dep:time", "std"]
 testing = ["std"]
 
 default = ["std"]
@@ -54,6 +54,7 @@ access-control  = ["std", "dep:prefix-trie"]
 aws-lc-rs = { workspace = true, optional = true }
 bitflags = { workspace = true, optional = true }
 critical-section = { workspace = true, optional = true }
+ed448-goldilocks = { workspace = true, optional = true }
 data-encoding = { workspace = true, features = ["alloc"] }
 idna.workspace = true
 ipnet.workspace = true
